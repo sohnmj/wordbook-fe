@@ -22,13 +22,12 @@ interface WordBook {
   name: string;
 }
 
-const LANGUAGES = [
-  { value: "English",  label: "영어" },
-  { value: "Japanese", label: "일본어" },
-  { value: "Chinese",  label: "중국어" },
-  { value: "French",   label: "프랑스어" },
-  { value: "Spanish",  label: "스페인어" },
-];
+// 서버는 lang으로 English만 받는다
+const SEARCH_LANG = "English";
+
+// 서버 검사와 같은 규칙: 영어 알파벳 단어, 단어 사이에는 공백·하이픈·아포스트로피 중 하나만
+const KEYWORD_PATTERN = /^[A-Za-z]+(?:[ '-][A-Za-z]+)*$/;
+const normalizeKeyword = (input: string) => input.trim().replace(/\s+/g, " ");
 
 const TOPICS = ["일상", "비즈니스", "여행", "음식", "스포츠", "기술", "문화", "기타"];
 
@@ -47,7 +46,7 @@ const IN_PROGRESS_DELAY_MS = 1_500;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // 버튼 클릭 1회 = 키 1개. 네트워크 오류·타임아웃·409는 같은 키로 재시도한다.
-// 400·429·500·503은 재시도하지 않고 호출한 쪽에서 code로 처리한다.
+// 400·422·429·500·503은 재시도하지 않고 호출한 쪽에서 code로 처리한다.
 const searchWord = async (body: SearchRequest): Promise<WordResult> => {
   const key = crypto.randomUUID();
   let lastError: unknown;
@@ -78,6 +77,13 @@ const searchErrorMessage = (err: unknown): string => {
   switch (data?.code) {
     case "INVALID_INPUT":
       return stripFieldPrefix(data.message) || "입력값을 확인해주세요.";
+    // 422: OpenAI를 실제로 호출했으므로 사용량이 차감된 채로 남는다
+    case "WORD_NOT_FOUND":
+      return "사전에 없는 단어예요. 철자를 확인해 주세요. (검색 횟수 1회 차감)";
+    case "MEANING_MISMATCH":
+      return "단어와 뜻이 맞지 않아요. 뜻을 비우거나 고쳐서 다시 검색해 주세요. (검색 횟수 1회 차감)";
+    case "CONTENT_REJECTED":
+      return "이 단어로는 예문을 만들 수 없어요. (검색 횟수 1회 차감)";
     case "USAGE_EXHAUSTED":
       return "오늘 사용 가능한 횟수를 모두 사용했습니다.";
     case "AI_UNAVAILABLE":
@@ -94,13 +100,18 @@ const HighlightedExample = ({
   example: string; start: number; end: number;
 }) => {
   if (!example) return null;
+  // end(lastIndex)는 마지막 글자를 포함하는 위치. 단어를 못 찾으면 둘 다 -1
+  const valid = start >= 0 && end >= start && end < example.length;
+  if (!valid) {
+    return <p className="text-gray-800 text-sm leading-relaxed">{example}</p>;
+  }
   return (
     <p className="text-gray-800 text-sm leading-relaxed">
       {example.slice(0, start)}
       <span className="bg-marker text-gray-900 font-semibold px-0.5 rounded-sm">
-        {example.slice(start, end)}
+        {example.slice(start, end + 1)}
       </span>
-      {example.slice(end)}
+      {example.slice(end + 1)}
     </p>
   );
 };
@@ -109,7 +120,7 @@ const HomePage = () => {
   const { logout } = useAuth();
   const navigate = useNavigate();
 
-  const [form, setForm] = useState({ keyword: "", lang: "English", topic: "일상", meaning: "" });
+  const [form, setForm] = useState({ keyword: "", lang: SEARCH_LANG, topic: "일상", meaning: "" });
   const [result, setResult] = useState<WordResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -236,16 +247,24 @@ const HomePage = () => {
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.keyword.trim() || !usageCount) return;
+    const keyword = normalizeKeyword(form.keyword);
+    if (!keyword || !usageCount) return;
 
     setError(null);
     setResult(null);
-    setLoading(true);
     setSearched(true);
+
+    // 서버도 400으로 막지만, 요청 없이 미리 안내한다 (사용량 변화 없음)
+    if (!KEYWORD_PATTERN.test(keyword)) {
+      setError("영어 단어로 입력해 주세요. (단어 사이에는 공백, -, ' 하나만 쓸 수 있어요)");
+      return;
+    }
+
+    setLoading(true);
 
     try {
       const data = await searchWord({
-        keyword: form.keyword.trim(),
+        keyword,
         lang: form.lang,
         topic: form.topic,
         meaning: form.meaning.trim(),
@@ -255,13 +274,13 @@ const HomePage = () => {
       setError(searchErrorMessage(err));
     } finally {
       setLoading(false);
-      // 실패 시 사용량은 환불되거나 차감되지 않으므로 성공·실패 모두 다시 조회
+      // 실패 시 환불·미차감(422는 차감)되므로 성공·실패 모두 다시 조회
       fetchUsage();
     }
   };
 
   const handleReset = () => {
-    setForm({ keyword: "", lang: "English", topic: "일상", meaning: "" });
+    setForm({ keyword: "", lang: SEARCH_LANG, topic: "일상", meaning: "" });
     setResult(null);
     setError(null);
     setSearched(false);
@@ -380,20 +399,11 @@ const HomePage = () => {
 
             <div className="grid grid-cols-2 gap-4">
               <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-1.5">언어</label>
-                <select
-                  name="lang"
-                  value={form.lang}
-                  onChange={handleChange}
-                  disabled={!hasUsage}
-                  className="w-full border border-gray-300 rounded-md px-3 py-2 text-sm
-                             focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/20 bg-white
-                             disabled:bg-gray-100 disabled:cursor-not-allowed"
-                >
-                  {LANGUAGES.map((l) => (
-                    <option key={l.value} value={l.value}>{l.label}</option>
-                  ))}
-                </select>
+                <span className="block text-sm font-semibold text-gray-700 mb-1.5">언어</span>
+                {/* 서버가 English만 받으므로 선택 없이 고정 표시 */}
+                <div className="w-full border border-gray-300 rounded-md px-3 py-2 text-sm bg-gray-100 text-gray-600">
+                  영어
+                </div>
               </div>
               <div>
                 <label className="block text-sm font-semibold text-gray-700 mb-1.5">주제</label>

@@ -33,13 +33,18 @@ type Tab = "my" | "popular";
 
 const HighlightedExample = ({ example, start, end }: { example: string; start: number; end: number }) => {
   if (!example) return null;
+  // end(lastIndex)는 마지막 글자를 포함하는 위치. 단어를 못 찾으면 둘 다 -1
+  const valid = start >= 0 && end >= start && end < example.length;
+  if (!valid) {
+    return <span className="text-gray-600 text-sm leading-relaxed">{example}</span>;
+  }
   return (
     <span className="text-gray-600 text-sm leading-relaxed">
       {example.slice(0, start)}
       <mark className="bg-marker text-gray-900 font-semibold px-0.5 rounded-sm not-italic">
-        {example.slice(start, end)}
+        {example.slice(start, end + 1)}
       </mark>
-      {example.slice(end)}
+      {example.slice(end + 1)}
     </span>
   );
 };
